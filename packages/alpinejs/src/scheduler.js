@@ -5,6 +5,7 @@ let queue = []
 let lastFlushedIndex = -1
 let queueNeedsSort = false
 let transactionActive = false
+let cancelledJobs = new Set
 
 export function scheduler (callback) { queueJob(callback) }
 
@@ -18,6 +19,8 @@ export function commitTransaction() {
 }
 
 function queueJob(job) {
+    if (cancelledJobs.has(job)) return
+
     if (! queue.includes(job)) {
         queue.push(job)
 
@@ -30,7 +33,11 @@ function queueJob(job) {
 export function dequeueJob(job) {
     let index = queue.indexOf(job)
 
-    if (index !== -1 && index > lastFlushedIndex) queue.splice(index, 1)
+    if (index === -1) return
+
+    if (index > lastFlushedIndex) queue.splice(index, 1)
+
+    cancelledJobs.add(job)
 }
 
 function queueFlush() {
@@ -50,13 +57,15 @@ export function flushJobs() {
     for (let i = 0; i < queue.length; i++) {
         if (queueNeedsSort) sortPendingJobs(i)
 
-        queue[i]()
         lastFlushedIndex = i
+
+        queue[i]()
     }
 
     queue.length = 0
     lastFlushedIndex = -1
     queueNeedsSort = false
+    cancelledJobs.clear()
 
     flushing = false
 }

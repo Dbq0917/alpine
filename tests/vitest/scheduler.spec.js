@@ -150,6 +150,20 @@ describe('scheduler priorities', () => {
         expect(runs).toEqual(['kept'])
     })
 
+    it('still runs later jobs when a job dequeues itself', () => {
+        let runs = []
+        let job = () => {
+            runs.push('removed')
+            dequeueJob(job)
+        }
+
+        scheduler(job)
+        scheduler(() => runs.push('kept'))
+        flushJobs()
+
+        expect(runs).toEqual(['removed', 'kept'])
+    })
+
     it('can dequeue pending structural work', () => {
         let runs = []
         let removed = structural(() => runs.push('removed'))
