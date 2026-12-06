@@ -108,8 +108,36 @@ Now change the "count" in the following example and observe the changes made by 
 <!-- END_VERBATIM -->
 
 > `$persist` works with primitive values as well as with arrays and objects.
-However, it is worth noting that localStorage must be cleared when the type of the variable changes.<br>
-> Given the previous example, if we change count to a value of `$persist({ value: 0 })`, then localStorage must be cleared or the variable 'count' renamed.
+If the shape of the persisted value changes between releases, Alpine will keep compatible cached fields and fill in any missing fields from the default value. If the cached value cannot be recovered, Alpine will use the new default instead.
+
+<a name="cross-tab-sync"></a>
+## Syncing between tabs
+
+Persisted values stay in sync between open tabs. When another tab changes the same value, Alpine applies the change without requiring a reload.
+
+If both tabs have unsaved changes, Alpine keeps the values changed in the current tab and applies changes to the other fields from the incoming state. This prevents a stale snapshot in another tab from closing a row, changing a filter, or moving the page that you just changed in the active tab.
+
+<a name="storage-errors"></a>
+## Handling storage errors
+
+Storage writes can fail because the quota is full or because the browser has blocked storage access. In that case the value still changes locally, but Alpine cannot save it.
+
+Alpine dispatches an `alpine:persist-error` event on `window` so the failure can be shown immediately:
+
+```js
+window.addEventListener('alpine:persist-error', event => {
+    // event.detail: { key, value, storage, error }
+    showSaveError(event.detail.error)
+})
+```
+
+You can also handle failures for an individual value with `.onError`:
+
+```alpine
+<div x-data="{ table: $persist({ page: 1 }).as('table').onError(error => showSaveError(error)) }">
+    ...
+</div>
+```
 
 <a name="custom-key"></a>
 ## Setting a custom key
