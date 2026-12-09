@@ -56,7 +56,7 @@ class Tokenizer {
 
             const char = this.input[this.position];
 
-            if (this.isDigit(char)) {
+            if (this.isDigit(char) || (char === '.' && this.isDigit(this.peek()))) {
                 this.readNumber();
             } else if (this.isAlpha(char) || char === '_' || char === '$') {
                 this.readIdentifierOrKeyword();
@@ -89,6 +89,10 @@ class Tokenizer {
         return /[0-9]/.test(char);
     }
 
+    isHexDigit(char) {
+        return /[0-9a-fA-F]/.test(char);
+    }
+
     isAlpha(char) {
         return /[a-zA-Z]/.test(char);
     }
@@ -103,22 +107,88 @@ class Tokenizer {
 
     readNumber() {
         const start = this.position;
-        let hasDecimal = false;
+        let raw
 
-        while (this.position < this.input.length) {
-            const char = this.input[this.position];
-            if (this.isDigit(char)) {
-                this.position++;
-            } else if (char === '.' && !hasDecimal) {
-                hasDecimal = true;
-                this.position++;
+        if (this.input[this.position] === '0' && /[xXbBoO]/.test(this.peek())) {
+            const prefix = this.peek();
+            const digitTest = prefix === 'x' || prefix === 'X'
+                ? char => this.isHexDigit(char)
+                : prefix === 'b' || prefix === 'B'
+                    ? char => char === '0' || char === '1'
+                    : char => /[0-7]/.test(char)
+
+            this.position += 2
+            raw = this.input.slice(start, this.position) + this.consumeDigitSequence(digitTest)
+
+            if (raw.length === 2) {
+                throw new Error(`Invalid number starting at position ${start}`)
+            }
+        } else {
+            const startsWithDot = this.input[this.position] === '.'
+
+            if (startsWithDot) {
+                raw = '.'
+                this.position++
+                raw += this.consumeDigitSequence(char => this.isDigit(char))
             } else {
-                break;
+                raw = this.consumeDigitSequence(char => this.isDigit(char))
+            }
+
+            if (! startsWithDot && this.input[this.position] === '.') {
+                raw += '.'
+                this.position++
+
+                if (this.isDigit(this.input[this.position])) {
+                    raw += this.consumeDigitSequence(char => this.isDigit(char))
+                }
+            }
+
+            if (this.input[this.position] === 'e' || this.input[this.position] === 'E') {
+                const exponentStart = this.position
+                let exponent = this.input[this.position]
+                this.position++
+
+                if (this.input[this.position] === '+' || this.input[this.position] === '-') {
+                    exponent += this.input[this.position]
+                    this.position++
+                }
+
+                if (this.isDigit(this.input[this.position])) {
+                    raw += exponent + this.consumeDigitSequence(char => this.isDigit(char))
+                } else {
+                    this.position = exponentStart
+                }
             }
         }
 
-        const value = this.input.slice(start, this.position);
-        this.tokens.push(new Token('NUMBER', parseFloat(value), start, this.position));
+        const value = Number(raw.replace(/_/g, ''))
+
+        this.tokens.push(new Token('NUMBER', value, start, this.position));
+    }
+
+    consumeDigitSequence(isValidDigit) {
+        const start = this.position
+
+        if (! isValidDigit(this.input[this.position])) {
+            return ''
+        }
+
+        this.position++
+
+        while (this.position < this.input.length) {
+            const char = this.input[this.position]
+
+            if (isValidDigit(char)) {
+                this.position++
+            } else if (char === '_'
+                && isValidDigit(this.input[this.position + 1])) {
+                this.position += 2
+            } else {
+                break
+            }
+        }
+
+        return this.input.slice(start, this.position)
     }
 
     readIdentifierOrKeyword() {
@@ -266,361 +336,409 @@ class Parser {
     }
 
     parseExpression() {
-        return this.parseAssignment();
-    }
+        const binaryPrecedence = {
+            '||': 3,
+            '&&': 4,
+            '==': 5,
+            '!=': 5,
+            '===': 5,
+            '!==': 5,
+            '<': 6,
+            '>': 6,
+            '<=': 6,
+            '>=': 6,
+            '+': 7,
+            '-': 7,
+            '*': 8,
+            '/': 8,
+            '%': 8,
+        }
+        const assignmentPrecedence = 1
+        const ternaryPrecedence = 2
+        const unaryPrecedence = 9
 
-    parseAssignment() {
-        const expr = this.parseTernary();
+        const frames = [{
+            minPrecedence: 0,
+            stage: 'left',
+            left: null,
+        }]
+        let value
 
-        if (this.match('OPERATOR', '=')) {
-            const value = this.parseAssignment();
-            if (expr.type === 'Identifier' || expr.type === 'MemberExpression') {
-                return {
+        const pushExpression = (minPrecedence, parentStage) => {
+            frames[frames.length - 1].stage = parentStage
+            frames.push({
+                minPrecedence,
+                stage: 'left',
+                left: null,
+            })
+        }
+
+        const finishArray = frame => {
+            frame.left = {
+                type: 'ArrayExpression',
+                elements: frame.elements,
+            }
+            frame.stage = 'after'
+        }
+
+        const finishObject = frame => {
+            frame.left = {
+                type: 'ObjectExpression',
+                properties: frame.properties,
+            }
+            frame.stage = 'after'
+        }
+
+        while (frames.length > 0) {
+            const frame = frames[frames.length - 1]
+            const token = this.current()
+
+            if (frame.stage === 'left') {
+                if (token.type === 'OPERATOR' && ['++', '--', '!', '-', '+'].includes(token.value)) {
+                    this.advance()
+                    frame.operator = token.value
+                    pushExpression(unaryPrecedence, 'prefix')
+                    continue
+                }
+
+                if (this.match('NUMBER')) {
+                    frame.left = { type: 'Literal', value: this.previous().value }
+                    frame.stage = 'after'
+                    continue
+                }
+
+                if (this.match('STRING')) {
+                    frame.left = { type: 'Literal', value: this.previous().value }
+                    frame.stage = 'after'
+                    continue
+                }
+
+                if (this.match('BOOLEAN')) {
+                    frame.left = { type: 'Literal', value: this.previous().value }
+                    frame.stage = 'after'
+                    continue
+                }
+
+                if (this.match('NULL')) {
+                    frame.left = { type: 'Literal', value: null }
+                    frame.stage = 'after'
+                    continue
+                }
+
+                if (this.match('UNDEFINED')) {
+                    frame.left = { type: 'Literal', value: undefined }
+                    frame.stage = 'after'
+                    continue
+                }
+
+                if (this.match('IDENTIFIER')) {
+                    frame.left = { type: 'Identifier', name: this.previous().value }
+                    frame.stage = 'after'
+                    continue
+                }
+
+                if (this.match('PUNCTUATION', '(')) {
+                    pushExpression(0, 'group')
+                    continue
+                }
+
+                if (this.match('PUNCTUATION', '[')) {
+                    frame.elements = []
+                    frame.stage = 'arrayStart'
+                    continue
+                }
+
+                if (this.match('PUNCTUATION', '{')) {
+                    frame.properties = []
+                    frame.stage = 'objectKey'
+                    continue
+                }
+
+                throw new Error(`Unexpected token: ${token.type} "${token.value}"`)
+            }
+
+            if (frame.stage === 'prefix') {
+                frame.left = frame.operator === '++' || frame.operator === '--'
+                    ? {
+                        type: 'UpdateExpression',
+                        operator: frame.operator,
+                        argument: value,
+                        prefix: true,
+                    }
+                    : {
+                        type: 'UnaryExpression',
+                        operator: frame.operator,
+                        argument: value,
+                        prefix: true,
+                    }
+                frame.stage = 'after'
+                continue
+            }
+
+            if (frame.stage === 'group') {
+                this.consume('PUNCTUATION', ')')
+                frame.left = value
+                frame.stage = 'after'
+                continue
+            }
+
+            if (frame.stage === 'binary') {
+                frame.left = {
+                    type: 'BinaryExpression',
+                    operator: frame.operator,
+                    left: frame.left,
+                    right: value,
+                }
+                frame.stage = 'after'
+                continue
+            }
+
+            if (frame.stage === 'assignment') {
+                if (frame.left.type !== 'Identifier' && frame.left.type !== 'MemberExpression') {
+                    throw new Error('Invalid assignment target')
+                }
+
+                frame.left = {
                     type: 'AssignmentExpression',
-                    left: expr,
+                    left: frame.left,
                     operator: '=',
-                    right: value
-                };
+                    right: value,
+                }
+                frame.stage = 'after'
+                continue
             }
-            throw new Error('Invalid assignment target');
-        }
 
-        return expr;
-    }
+            if (frame.stage === 'ternaryConsequent') {
+                frame.consequent = value
+                this.consume('PUNCTUATION', ':')
+                pushExpression(0, 'ternaryAlternate')
+                continue
+            }
 
-    parseTernary() {
-        const expr = this.parseLogicalOr();
+            if (frame.stage === 'ternaryAlternate') {
+                frame.left = {
+                    type: 'ConditionalExpression',
+                    test: frame.test,
+                    consequent: frame.consequent,
+                    alternate: value,
+                }
+                frame.stage = 'after'
+                continue
+            }
 
-        if (this.match('PUNCTUATION', '?')) {
-            const consequent = this.parseExpression();
-            this.consume('PUNCTUATION', ':');
-            const alternate = this.parseExpression();
-            return {
-                type: 'ConditionalExpression',
-                test: expr,
-                consequent,
-                alternate
-            };
-        }
+            if (frame.stage === 'callStart') {
+                if (this.match('PUNCTUATION', ')')) {
+                    frame.left = {
+                        type: 'CallExpression',
+                        callee: frame.left,
+                        arguments: frame.args,
+                    }
+                    frame.stage = 'after'
+                    continue
+                }
 
-        return expr;
-    }
+                pushExpression(0, 'callArgument')
+                continue
+            }
 
-    parseLogicalOr() {
-        let expr = this.parseLogicalAnd();
+            if (frame.stage === 'callArgument') {
+                frame.args.push(value)
 
-        while (this.match('OPERATOR', '||')) {
-            const operator = this.previous().value;
-            const right = this.parseLogicalAnd();
-            expr = {
-                type: 'BinaryExpression',
-                operator,
-                left: expr,
-                right
-            };
-        }
+                if (this.match('PUNCTUATION', ',')) {
+                    pushExpression(0, 'callArgument')
+                    continue
+                }
 
-        return expr;
-    }
-
-    parseLogicalAnd() {
-        let expr = this.parseEquality();
-
-        while (this.match('OPERATOR', '&&')) {
-            const operator = this.previous().value;
-            const right = this.parseEquality();
-            expr = {
-                type: 'BinaryExpression',
-                operator,
-                left: expr,
-                right
-            };
-        }
-
-        return expr;
-    }
-
-    parseEquality() {
-        let expr = this.parseRelational();
-
-        while (this.match('OPERATOR', '==', '!=', '===', '!==')) {
-            const operator = this.previous().value;
-            const right = this.parseRelational();
-            expr = {
-                type: 'BinaryExpression',
-                operator,
-                left: expr,
-                right
-            };
-        }
-
-        return expr;
-    }
-
-    parseRelational() {
-        let expr = this.parseAdditive();
-
-        while (this.match('OPERATOR', '<', '>', '<=', '>=')) {
-            const operator = this.previous().value;
-            const right = this.parseAdditive();
-            expr = {
-                type: 'BinaryExpression',
-                operator,
-                left: expr,
-                right
-            };
-        }
-
-        return expr;
-    }
-
-    parseAdditive() {
-        let expr = this.parseMultiplicative();
-
-        while (this.match('OPERATOR', '+', '-')) {
-            const operator = this.previous().value;
-            const right = this.parseMultiplicative();
-            expr = {
-                type: 'BinaryExpression',
-                operator,
-                left: expr,
-                right
-            };
-        }
-
-        return expr;
-    }
-
-    parseMultiplicative() {
-        let expr = this.parseUnary();
-
-        while (this.match('OPERATOR', '*', '/', '%')) {
-            const operator = this.previous().value;
-            const right = this.parseUnary();
-            expr = {
-                type: 'BinaryExpression',
-                operator,
-                left: expr,
-                right
-            };
-        }
-
-        return expr;
-    }
-
-    parseUnary() {
-        // Handle prefix increment/decrement
-        if (this.match('OPERATOR', '++', '--')) {
-            const operator = this.previous().value;
-            const argument = this.parseUnary();
-            return {
-                type: 'UpdateExpression',
-                operator,
-                argument,
-                prefix: true
-            };
-        }
-
-        // Handle other unary operators
-        if (this.match('OPERATOR', '!', '-', '+')) {
-            const operator = this.previous().value;
-            const argument = this.parseUnary();
-            return {
-                type: 'UnaryExpression',
-                operator,
-                argument,
-                prefix: true
-            };
-        }
-
-        return this.parsePostfix();
-    }
-
-    parsePostfix() {
-        let expr = this.parseMember();
-
-        // Handle postfix increment/decrement
-        if (this.match('OPERATOR', '++', '--')) {
-            const operator = this.previous().value;
-            return {
-                type: 'UpdateExpression',
-                operator,
-                argument: expr,
-                prefix: false
-            };
-        }
-
-        return expr;
-    }
-
-    parseMember() {
-        let expr = this.parsePrimary();
-
-        while (true) {
-            if (this.match('PUNCTUATION', '.')) {
-                const name = this.consumeIdentifierName();
-                expr = {
-                    type: 'MemberExpression',
-                    object: expr,
-                    property: { type: 'Identifier', name },
-                    computed: false
-                };
-            } else if (this.match('PUNCTUATION', '[')) {
-                const property = this.parseExpression();
-                this.consume('PUNCTUATION', ']');
-                expr = {
-                    type: 'MemberExpression',
-                    object: expr,
-                    property,
-                    computed: true
-                };
-            } else if (this.match('PUNCTUATION', '(')) {
-                const args = this.parseArguments();
-                expr = {
+                this.consume('PUNCTUATION', ')')
+                frame.left = {
                     type: 'CallExpression',
-                    callee: expr,
-                    arguments: args
-                };
-            } else {
-                break;
-            }
-        }
-
-        return expr;
-    }
-
-    parseArguments() {
-        const args = [];
-
-        if (!this.check('PUNCTUATION', ')')) {
-            do {
-                args.push(this.parseExpression());
-            } while (this.match('PUNCTUATION', ','));
-        }
-
-        this.consume('PUNCTUATION', ')');
-        return args;
-    }
-
-    parsePrimary() {
-        // Numbers
-        if (this.match('NUMBER')) {
-            return { type: 'Literal', value: this.previous().value };
-        }
-
-        // Strings
-        if (this.match('STRING')) {
-            return { type: 'Literal', value: this.previous().value };
-        }
-
-        // Booleans
-        if (this.match('BOOLEAN')) {
-            return { type: 'Literal', value: this.previous().value };
-        }
-
-        // Null
-        if (this.match('NULL')) {
-            return { type: 'Literal', value: null };
-        }
-
-        // Undefined
-        if (this.match('UNDEFINED')) {
-            return { type: 'Literal', value: undefined };
-        }
-
-        // Identifiers
-        if (this.match('IDENTIFIER')) {
-            return { type: 'Identifier', name: this.previous().value };
-        }
-
-        // Grouping expressions
-        if (this.match('PUNCTUATION', '(')) {
-            const expr = this.parseExpression();
-            this.consume('PUNCTUATION', ')');
-            return expr;
-        }
-
-        // Array literals
-        if (this.match('PUNCTUATION', '[')) {
-            return this.parseArrayLiteral();
-        }
-
-        // Object literals
-        if (this.match('PUNCTUATION', '{')) {
-            return this.parseObjectLiteral();
-        }
-
-        throw new Error(`Unexpected token: ${this.current().type} "${this.current().value}"`);
-    }
-
-    parseArrayLiteral() {
-        const elements = [];
-
-        while (!this.check('PUNCTUATION', ']') && !this.isAtEnd()) {
-            elements.push(this.parseExpression());
-            if (this.match('PUNCTUATION', ',')) {
-                // Handle trailing comma
-                if (this.check('PUNCTUATION', ']')) {
-                    break;
+                    callee: frame.left,
+                    arguments: frame.args,
                 }
-            } else {
-                break;
-            }
-        }
-
-        this.consume('PUNCTUATION', ']');
-        return {
-            type: 'ArrayExpression',
-            elements
-        };
-    }
-
-    parseObjectLiteral() {
-        const properties = [];
-
-        while (!this.check('PUNCTUATION', '}') && !this.isAtEnd()) {
-            let key;
-            let computed = false;
-
-            if (this.match('STRING')) {
-                key = { type: 'Literal', value: this.previous().value };
-            } else if (this.checkIdentifierName()) {
-                const name = this.consumeIdentifierName();
-                key = { type: 'Identifier', name };
-            } else if (this.match('PUNCTUATION', '[')) {
-                key = this.parseExpression();
-                computed = true;
-                this.consume('PUNCTUATION', ']');
-            } else {
-                throw new Error('Expected property key');
+                frame.stage = 'after'
+                continue
             }
 
-            this.consume('PUNCTUATION', ':');
-            const value = this.parseExpression();
-
-            properties.push({
-                type: 'Property',
-                key,
-                value,
-                computed,
-                shorthand: false
-            });
-
-            if (this.match('PUNCTUATION', ',')) {
-                // Handle trailing comma
-                if (this.check('PUNCTUATION', '}')) {
-                    break;
+            if (frame.stage === 'computed') {
+                this.consume('PUNCTUATION', ']')
+                frame.left = {
+                    type: 'MemberExpression',
+                    object: frame.object,
+                    property: value,
+                    computed: true,
                 }
-            } else {
-                break;
+                frame.stage = 'after'
+                continue
             }
+
+            if (frame.stage === 'arrayStart') {
+                if (this.match('PUNCTUATION', ']')) {
+                    finishArray(frame)
+                    continue
+                }
+
+                pushExpression(0, 'arrayElement')
+                continue
+            }
+
+            if (frame.stage === 'arrayElement') {
+                frame.elements.push(value)
+
+                if (this.match('PUNCTUATION', ',')) {
+                    if (this.match('PUNCTUATION', ']')) {
+                        finishArray(frame)
+                    } else {
+                        pushExpression(0, 'arrayElement')
+                    }
+                    continue
+                }
+
+                this.consume('PUNCTUATION', ']')
+                finishArray(frame)
+                continue
+            }
+
+            if (frame.stage === 'objectKey') {
+                if (this.match('PUNCTUATION', '}')) {
+                    finishObject(frame)
+                    continue
+                }
+
+                if (this.match('STRING')) {
+                    frame.key = {
+                        node: { type: 'Literal', value: this.previous().value },
+                        computed: false,
+                    }
+                    frame.stage = 'objectColon'
+                    continue
+                }
+
+                if (this.checkIdentifierName()) {
+                    frame.key = {
+                        node: { type: 'Identifier', name: this.consumeIdentifierName() },
+                        computed: false,
+                    }
+                    frame.stage = 'objectColon'
+                    continue
+                }
+
+                if (this.match('PUNCTUATION', '[')) {
+                    pushExpression(0, 'objectComputedKey')
+                    continue
+                }
+
+                throw new Error('Expected property key')
+            }
+
+            if (frame.stage === 'objectComputedKey') {
+                this.consume('PUNCTUATION', ']')
+                frame.key = {
+                    node: value,
+                    computed: true,
+                }
+                frame.stage = 'objectColon'
+                continue
+            }
+
+            if (frame.stage === 'objectColon') {
+                this.consume('PUNCTUATION', ':')
+                pushExpression(0, 'objectValue')
+                continue
+            }
+
+            if (frame.stage === 'objectValue') {
+                frame.properties.push({
+                    type: 'Property',
+                    key: frame.key.node,
+                    value,
+                    computed: frame.key.computed,
+                    shorthand: false,
+                })
+                frame.key = null
+
+                if (this.match('PUNCTUATION', ',')) {
+                    if (this.match('PUNCTUATION', '}')) {
+                        finishObject(frame)
+                    } else {
+                        frame.stage = 'objectKey'
+                    }
+                    continue
+                }
+
+                this.consume('PUNCTUATION', '}')
+                finishObject(frame)
+                continue
+            }
+
+            if (frame.stage !== 'after') {
+                throw new Error(`Unknown parser state: ${frame.stage}`)
+            }
+
+            if (this.match('PUNCTUATION', '.')) {
+                frame.left = {
+                    type: 'MemberExpression',
+                    object: frame.left,
+                    property: {
+                        type: 'Identifier',
+                        name: this.consumeIdentifierName(),
+                    },
+                    computed: false,
+                }
+                continue
+            }
+
+            if (this.match('PUNCTUATION', '(')) {
+                frame.args = []
+                frame.stage = 'callStart'
+                continue
+            }
+
+            if (this.match('PUNCTUATION', '[')) {
+                frame.object = frame.left
+                pushExpression(0, 'computed')
+                continue
+            }
+
+            if (this.match('OPERATOR', '++', '--')) {
+                frame.left = {
+                    type: 'UpdateExpression',
+                    operator: this.previous().value,
+                    argument: frame.left,
+                    prefix: false,
+                }
+                continue
+            }
+
+            if (token.type === 'PUNCTUATION' && token.value === '?' && ternaryPrecedence >= frame.minPrecedence) {
+                this.advance()
+                frame.test = frame.left
+                pushExpression(0, 'ternaryConsequent')
+                continue
+            }
+
+            if (token.type === 'OPERATOR' && token.value === '=' && assignmentPrecedence >= frame.minPrecedence) {
+                this.advance()
+                frame.operator = token.value
+                pushExpression(assignmentPrecedence, 'assignment')
+                continue
+            }
+
+            if (token.type === 'OPERATOR' && binaryPrecedence[token.value] !== undefined) {
+                const precedence = binaryPrecedence[token.value]
+
+                if (precedence >= frame.minPrecedence) {
+                    this.advance()
+                    frame.operator = token.value
+                    pushExpression(precedence + 1, 'binary')
+                    continue
+                }
+            }
+
+            frames.pop()
+            value = frame.left
         }
 
-        this.consume('PUNCTUATION', '}');
-        return {
-            type: 'ObjectExpression',
-            properties
-        };
+        return value
     }
 
     match(...args) {
@@ -710,255 +828,483 @@ class Parser {
 
 class Evaluator {
     evaluate({ node, scope = {}, context = null, forceBindingRootScopeToFunctions = true }) {
-        switch (node.type) {
-            case 'Literal':
-                return node.value;
+        const frames = [{
+            node,
+            scope,
+            context,
+            forceBindingRootScopeToFunctions,
+            stage: 'start',
+        }]
+        let result
 
-            case 'Identifier':
-                this.checkForDangerousKeywords(node.name)
+        const push = (node, stage = 'start') => {
+            frames.push({
+                node,
+                scope,
+                context,
+                forceBindingRootScopeToFunctions,
+                stage,
+            })
+        }
 
-                if (node.name in scope) {
-                    const value = scope[node.name];
+        const complete = value => {
+            frames.pop()
+            result = value
+        }
+
+        const completeMemberRead = (frame, property) => {
+            property = this.checkForDangerousKeywords(property)
+
+            let memberValue = frame.objectValue[property]
+
+            this.checkForDangerousValues(memberValue)
+
+            if (typeof memberValue === 'function') {
+                if (forceBindingRootScopeToFunctions) {
+                    memberValue = memberValue.bind(scope)
+                } else {
+                    memberValue = memberValue.bind(frame.objectValue)
+                }
+            }
+
+            complete(memberValue)
+        }
+
+        const completeCall = frame => {
+            let returnValue
+
+            if (frame.callKind === 'member') {
+                frame.prop = this.checkForDangerousKeywords(frame.prop)
+
+                let func = frame.objectValue[frame.prop]
+                if (typeof func !== 'function') {
+                    throw new Error('Value is not a function');
+                }
+
+                this.checkForDangerousValues(func)
+
+                returnValue = func.apply(frame.objectValue, frame.args)
+            } else if (frame.callKind === 'direct') {
+                if (frame.func === undefined && ! (frame.name in scope)) {
+                    throw new Error(`Undefined variable: ${frame.name}`);
+                }
+
+                if (typeof frame.func !== 'function') {
+                    throw new Error('Value is not a function');
+                }
+
+                this.checkForDangerousValues(frame.func)
+
+                returnValue = frame.func.apply(frame.thisValue, frame.args)
+            } else {
+                if (typeof frame.func !== 'function') {
+                    throw new Error('Value is not a function');
+                }
+
+                this.checkForDangerousValues(frame.func)
+
+                returnValue = frame.func.apply(context, frame.args)
+            }
+
+            this.checkForDangerousValues(returnValue)
+
+            complete(returnValue)
+        }
+
+        const completeMemberAssignment = (frame, property) => {
+            if (this.isDOMObject(frame.objectValue)) {
+                throw new Error('Property assignments on DOM objects are prohibited in the CSP build');
+            }
+
+            frame.objectValue[this.checkForDangerousKeywords(property)] = frame.assignedValue
+
+            complete(frame.assignedValue)
+        }
+
+        const completeMemberUpdate = (frame, property) => {
+            if (this.isDOMObject(frame.objectValue)) {
+                throw new Error('Property assignments on DOM objects are prohibited in the CSP build');
+            }
+
+            property = this.checkForDangerousKeywords(property)
+
+            const oldValue = frame.objectValue[property]
+            const newValue = frame.node.operator === '++'
+                ? oldValue + 1
+                : oldValue - 1
+
+            frame.objectValue[property] = newValue
+
+            complete(frame.node.prefix ? newValue : oldValue)
+        }
+
+        while (frames.length > 0) {
+            const frame = frames[frames.length - 1]
+            const node = frame.node
+
+            switch (node.type) {
+                case 'Literal':
+                    complete(node.value)
+                    break;
+
+                case 'Identifier': {
+                    this.checkForDangerousKeywords(node.name)
+
+                    if (! (node.name in scope)) {
+                        throw new Error(`Undefined variable: ${node.name}`);
+                    }
+
+                    let value = scope[node.name];
 
                     this.checkForDangerousValues(value)
 
-                    // If it's a function and we're accessing it directly (not calling it),
-                    // bind it to scope to preserve 'this' context for later calls
                     if (typeof value === 'function') {
-                        return value.bind(scope);
+                        value = value.bind(scope);
                     }
 
-                    return value;
+                    complete(value)
+                    break;
                 }
 
-                throw new Error(`Undefined variable: ${node.name}`);
-
-            case 'MemberExpression':
-                const object = this.evaluate({ node: node.object, scope, context, forceBindingRootScopeToFunctions });
-                if (object == null) {
-                    throw new Error('Cannot read property of null or undefined');
-                }
-
-                let property;
-                if (node.computed) {
-                    property = this.evaluate({ node: node.property, scope, context, forceBindingRootScopeToFunctions });
-                } else {
-                    property = node.property.name;
-                }
-
-                property = this.checkForDangerousKeywords(property)
-
-                let memberValue = object[property];
-
-                this.checkForDangerousValues(memberValue)
-
-                // If the accessed value is a function, bind it based on forceBindingRootScopeToFunctions flag
-                if (typeof memberValue === 'function') {
-                    if (forceBindingRootScopeToFunctions) {
-                        return memberValue.bind(scope);
-                    } else {
-                        return memberValue.bind(object);
-                    }
-                }
-
-                return memberValue;
-
-            case 'CallExpression':
-                const args = node.arguments.map(arg => this.evaluate({ node: arg, scope, context, forceBindingRootScopeToFunctions }));
-
-                let returnValue;
-
-                if (node.callee.type === 'MemberExpression') {
-                    // For member expressions, get the object and function separately to preserve context
-                    const obj = this.evaluate({ node: node.callee.object, scope, context, forceBindingRootScopeToFunctions });
-
-                    let prop;
-                    if (node.callee.computed) {
-                        prop = this.evaluate({ node: node.callee.property, scope, context, forceBindingRootScopeToFunctions });
-                    } else {
-                        prop = node.callee.property.name
+                case 'MemberExpression':
+                    if (frame.stage === 'start') {
+                        frame.stage = 'object'
+                        push(node.object)
+                        break
                     }
 
-                    prop = this.checkForDangerousKeywords(prop)
+                    if (frame.stage === 'object') {
+                        frame.objectValue = result
 
-                    let func = obj[prop];
-                    if (typeof func !== 'function') {
-                        throw new Error('Value is not a function');
-                    }
+                        if (frame.objectValue == null) {
+                            throw new Error('Cannot read property of null or undefined');
+                        }
 
-                    this.checkForDangerousValues(func)
-
-                    // For member expressions, always use the object as the 'this' context
-                    returnValue = func.apply(obj, args);
-                } else {
-                    // For direct function calls (identifiers), get the original function and apply context
-                    if (node.callee.type === 'Identifier') {
-                        const name = node.callee.name;
-
-                        this.checkForDangerousKeywords(name)
-
-                        let func;
-                        if (name in scope) {
-                            func = scope[name];
+                        if (node.computed) {
+                            frame.stage = 'property'
+                            push(node.property)
                         } else {
+                            completeMemberRead(frame, node.property.name)
+                        }
+                        break
+                    }
+
+                    completeMemberRead(frame, result)
+                    break;
+
+                case 'CallExpression':
+                    if (frame.stage === 'start') {
+                        frame.args = []
+                        frame.argIndex = 0
+
+                        if (node.callee.type === 'MemberExpression') {
+                            frame.callKind = 'member'
+                            frame.stage = 'callObject'
+                            push(node.callee.object)
+                            break
+                        }
+
+                        if (node.callee.type === 'Identifier') {
+                            const name = node.callee.name
+
+                            this.checkForDangerousKeywords(name)
+
+                            if (! (name in scope)) {
+                                throw new Error(`Undefined variable: ${name}`);
+                            }
+
+                            frame.callKind = 'direct'
+                            frame.name = name
+                            frame.func = scope[name]
+                            frame.thisValue = context !== null ? context : scope
+                            frame.stage = 'argsStart'
+                            break
+                        }
+
+                        frame.callKind = 'evaluated'
+                        frame.stage = 'callCallee'
+                        push(node.callee)
+                        break
+                    }
+
+                    if (frame.stage === 'callObject') {
+                        frame.objectValue = result
+
+                        if (node.callee.computed) {
+                            frame.stage = 'callProperty'
+                            push(node.callee.property)
+                        } else {
+                            frame.prop = node.callee.property.name
+                            frame.stage = 'argsStart'
+                        }
+                        break
+                    }
+
+                    if (frame.stage === 'callProperty') {
+                        frame.prop = result
+                        frame.stage = 'argsStart'
+                        break
+                    }
+
+                    if (frame.stage === 'callCallee') {
+                        frame.func = result
+                        frame.stage = 'argsStart'
+                        break
+                    }
+
+                    if (frame.stage === 'argsStart') {
+                        if (frame.argIndex >= node.arguments.length) {
+                            completeCall(frame)
+                        } else {
+                            frame.stage = 'argument'
+                            push(node.arguments[frame.argIndex])
+                        }
+                        break
+                    }
+
+                    frame.args.push(result)
+                    frame.argIndex++
+                    frame.stage = 'argsStart'
+                    break;
+
+                case 'UnaryExpression':
+                    if (frame.stage === 'start') {
+                        frame.stage = 'argument'
+                        push(node.argument)
+                        break
+                    }
+
+                    switch (node.operator) {
+                        case '!': complete(! result); break;
+                        case '-': complete(- result); break;
+                        case '+': complete(+ result); break;
+                        default:
+                            throw new Error(`Unknown unary operator: ${node.operator}`);
+                    }
+                    break;
+
+                case 'UpdateExpression':
+                    if (node.argument.type === 'Identifier') {
+                        const name = node.argument.name;
+                        this.checkForDangerousKeywords(name);
+                        if (! (name in scope)) {
                             throw new Error(`Undefined variable: ${name}`);
                         }
 
-                        if (typeof func !== 'function') {
-                            throw new Error('Value is not a function');
+                        const oldValue = scope[name];
+                        const newValue = node.operator === '++'
+                            ? oldValue + 1
+                            : oldValue - 1
+                        scope[name] = newValue;
+
+                        complete(node.prefix ? newValue : oldValue);
+                        break;
+                    }
+
+                    if (node.argument.type === 'MemberExpression') {
+                        if (frame.stage === 'start') {
+                            frame.stage = 'object'
+                            push(node.argument.object)
+                            break
                         }
 
-                        this.checkForDangerousValues(func)
+                        if (frame.stage === 'object') {
+                            frame.objectValue = result
 
-                        // For direct calls, use provided context or the scope
-                        const thisContext = context !== null ? context : scope;
-                        returnValue = func.apply(thisContext, args);
-                    } else {
-                        // For other expressions
-                        const callee = this.evaluate({ node: node.callee, scope, context, forceBindingRootScopeToFunctions });
-                        if (typeof callee !== 'function') {
-                            throw new Error('Value is not a function');
+                            if (node.argument.computed) {
+                                frame.stage = 'property'
+                                push(node.argument.property)
+                            } else {
+                                completeMemberUpdate(frame, node.argument.property.name)
+                            }
+                            break
                         }
 
-                        this.checkForDangerousValues(callee)
-
-                        // For other expressions, use provided context
-                        returnValue = callee.apply(context, args);
-                    }
-                }
-
-                this.checkForDangerousValues(returnValue)
-
-                return returnValue
-
-            case 'UnaryExpression':
-                const argument = this.evaluate({ node: node.argument, scope, context, forceBindingRootScopeToFunctions });
-                switch (node.operator) {
-                    case '!': return !argument;
-                    case '-': return -argument;
-                    case '+': return +argument;
-                    default:
-                        throw new Error(`Unknown unary operator: ${node.operator}`);
-                }
-
-            case 'UpdateExpression':
-                if (node.argument.type === 'Identifier') {
-                    const name = node.argument.name;
-                    this.checkForDangerousKeywords(name);
-                    if (!(name in scope)) {
-                        throw new Error(`Undefined variable: ${name}`);
+                        completeMemberUpdate(frame, result)
+                        break;
                     }
 
-                    const oldValue = scope[name];
-                    if (node.operator === '++') {
-                        scope[name] = oldValue + 1;
-                    } else if (node.operator === '--') {
-                        scope[name] = oldValue - 1;
+                    throw new Error('Invalid update expression target');
+
+                case 'BinaryExpression':
+                    if (frame.stage === 'start') {
+                        frame.stage = 'left'
+                        push(node.left)
+                        break
                     }
 
-                    return node.prefix ? scope[name] : oldValue;
-                } else if (node.argument.type === 'MemberExpression') {
-                    const obj = this.evaluate({ node: node.argument.object, scope, context, forceBindingRootScopeToFunctions });
-                    let prop = node.argument.computed
-                        ? this.evaluate({ node: node.argument.property, scope, context, forceBindingRootScopeToFunctions })
-                        : node.argument.property.name;
-                    if (this.isDOMObject(obj)) {
-                        throw new Error('Property assignments on DOM objects are prohibited in the CSP build');
+                    if (frame.stage === 'left') {
+                        frame.left = result
+
+                        if (node.operator === '&&' && ! frame.left) {
+                            complete(frame.left)
+                            break
+                        }
+
+                        if (node.operator === '||' && frame.left) {
+                            complete(frame.left)
+                            break
+                        }
+
+                        frame.stage = 'right'
+                        push(node.right)
+                        break
                     }
-                    prop = this.checkForDangerousKeywords(prop);
 
-                    const oldValue = obj[prop];
-                    if (node.operator === '++') {
-                        obj[prop] = oldValue + 1;
-                    } else if (node.operator === '--') {
-                        obj[prop] = oldValue - 1;
+                    switch (node.operator) {
+                        case '&&':
+                        case '||':
+                            complete(result);
+                            break;
+                        case '+': complete(frame.left + result); break;
+                        case '-': complete(frame.left - result); break;
+                        case '*': complete(frame.left * result); break;
+                        case '/': complete(frame.left / result); break;
+                        case '%': complete(frame.left % result); break;
+                        case '==': complete(frame.left == result); break;
+                        case '!=': complete(frame.left != result); break;
+                        case '===': complete(frame.left === result); break;
+                        case '!==': complete(frame.left !== result); break;
+                        case '<': complete(frame.left < result); break;
+                        case '>': complete(frame.left > result); break;
+                        case '<=': complete(frame.left <= result); break;
+                        case '>=': complete(frame.left >= result); break;
+                        default:
+                            throw new Error(`Unknown binary operator: ${node.operator}`);
+                    }
+                    break;
+
+                case 'ConditionalExpression':
+                    if (frame.stage === 'start') {
+                        frame.stage = 'test'
+                        push(node.test)
+                        break
                     }
 
-                    return node.prefix ? obj[prop] : oldValue;
-                }
-                throw new Error('Invalid update expression target');
-
-            case 'BinaryExpression':
-                const left = this.evaluate({ node: node.left, scope, context, forceBindingRootScopeToFunctions });
-
-                // Wrapped in a function so && and || can skip it when short-circuiting.
-                const evalRight = () => this.evaluate({ node: node.right, scope, context, forceBindingRootScopeToFunctions });
-
-                // Short-circuit && and || so side-effects on the right aren't evaluated when the result is already determined.
-                if (node.operator === '&&') return left && evalRight();
-                if (node.operator === '||') return left || evalRight();
-
-                const right = evalRight();
-
-                switch (node.operator) {
-                    case '+': return left + right;
-                    case '-': return left - right;
-                    case '*': return left * right;
-                    case '/': return left / right;
-                    case '%': return left % right;
-                    case '==': return left == right;
-                    case '!=': return left != right;
-                    case '===': return left === right;
-                    case '!==': return left !== right;
-                    case '<': return left < right;
-                    case '>': return left > right;
-                    case '<=': return left <= right;
-                    case '>=': return left >= right;
-                    default:
-                        throw new Error(`Unknown binary operator: ${node.operator}`);
-                }
-
-            case 'ConditionalExpression':
-                const test = this.evaluate({ node: node.test, scope, context, forceBindingRootScopeToFunctions });
-                return test
-                    ? this.evaluate({ node: node.consequent, scope, context, forceBindingRootScopeToFunctions })
-                    : this.evaluate({ node: node.alternate, scope, context, forceBindingRootScopeToFunctions });
-
-            case 'AssignmentExpression':
-                const value = this.evaluate({ node: node.right, scope, context, forceBindingRootScopeToFunctions });
-
-                if (node.left.type === 'Identifier') {
-                    this.checkForDangerousKeywords(node.left.name);
-                    scope[node.left.name] = value;
-                    return value;
-                } else if (node.left.type === 'MemberExpression') {
-                    const obj = this.evaluate({ node: node.left.object, scope, context, forceBindingRootScopeToFunctions });
-                    let prop = node.left.computed
-                        ? this.evaluate({ node: node.left.property, scope, context, forceBindingRootScopeToFunctions })
-                        : node.left.property.name;
-                    if (this.isDOMObject(obj)) {
-                        throw new Error('Property assignments on DOM objects are prohibited in the CSP build');
+                    if (frame.stage === 'test') {
+                        frame.stage = 'branch'
+                        push(result ? node.consequent : node.alternate)
+                        break
                     }
-                    prop = this.checkForDangerousKeywords(prop);
 
-                    obj[prop] = value;
-                    return value;
-                }
-                throw new Error('Invalid assignment target');
+                    complete(result)
+                    break;
 
-            case 'ArrayExpression':
-                return node.elements.map(el => this.evaluate({ node: el, scope, context, forceBindingRootScopeToFunctions }));
+                case 'AssignmentExpression':
+                    if (frame.stage === 'start') {
+                        frame.stage = 'right'
+                        push(node.right)
+                        break
+                    }
 
-            case 'ObjectExpression':
-                const result = {};
-                for (const prop of node.properties) {
-                    const key = prop.computed
-                        ? this.evaluate({ node: prop.key, scope, context, forceBindingRootScopeToFunctions })
-                        : prop.key.type === 'Identifier'
-                            ? prop.key.name
-                            : this.evaluate({ node: prop.key, scope, context, forceBindingRootScopeToFunctions });
-                    const value = this.evaluate({ node: prop.value, scope, context, forceBindingRootScopeToFunctions });
-                    result[key] = value;
-                }
-                return result;
+                    if (frame.stage === 'right') {
+                        frame.assignedValue = result
 
-            default:
-                throw new Error(`Unknown node type: ${node.type}`);
+                        if (node.left.type === 'Identifier') {
+                            this.checkForDangerousKeywords(node.left.name);
+                            scope[node.left.name] = frame.assignedValue;
+                            complete(frame.assignedValue);
+                            break
+                        }
+
+                        if (node.left.type === 'MemberExpression') {
+                            frame.stage = 'object'
+                            push(node.left.object)
+                            break
+                        }
+
+                        throw new Error('Invalid assignment target');
+                    }
+
+                    if (frame.stage === 'object') {
+                        frame.objectValue = result
+
+                        if (node.left.computed) {
+                            frame.stage = 'property'
+                            push(node.left.property)
+                        } else {
+                            completeMemberAssignment(frame, node.left.property.name)
+                        }
+                        break
+                    }
+
+                    completeMemberAssignment(frame, result)
+                    break;
+
+                case 'ArrayExpression':
+                    if (frame.stage === 'start') {
+                        frame.array = []
+                        frame.index = 0
+                        frame.stage = 'next'
+                        break
+                    }
+
+                    if (frame.stage === 'next') {
+                        if (frame.index >= node.elements.length) {
+                            complete(frame.array)
+                        } else {
+                            frame.stage = 'element'
+                            push(node.elements[frame.index])
+                        }
+                        break
+                    }
+
+                    frame.array.push(result)
+                    frame.index++
+                    frame.stage = 'next'
+                    break;
+
+                case 'ObjectExpression':
+                    if (frame.stage === 'start') {
+                        frame.object = {}
+                        frame.index = 0
+                        frame.stage = 'next'
+                        break
+                    }
+
+                    if (frame.stage === 'next') {
+                        if (frame.index >= node.properties.length) {
+                            complete(frame.object)
+                            break
+                        }
+
+                        frame.property = node.properties[frame.index]
+
+                        if (frame.property.computed) {
+                            frame.stage = 'computedKey'
+                            push(frame.property.key)
+                        } else {
+                            frame.key = frame.property.key.type === 'Identifier'
+                                ? frame.property.key.name
+                                : frame.property.key.value
+                            frame.stage = 'value'
+                            push(frame.property.value)
+                        }
+                        break
+                    }
+
+                    if (frame.stage === 'computedKey') {
+                        frame.key = result
+                        frame.stage = 'value'
+                        push(frame.property.value)
+                        break
+                    }
+
+                    frame.object[frame.key] = result
+                    frame.index++
+                    frame.stage = 'next'
+                    break;
+
+                default:
+                    throw new Error(`Unknown node type: ${node.type}`);
+            }
         }
+
+        return result
     }
 
     isDOMObject(obj) {
-        if (obj instanceof Node) return true
+        if (typeof Node !== 'undefined' && obj instanceof Node) return true
         if (typeof CSSStyleDeclaration !== 'undefined' && obj instanceof CSSStyleDeclaration) return true
         if (typeof DOMStringMap !== 'undefined' && obj instanceof DOMStringMap) return true
         if (typeof DOMTokenList !== 'undefined' && obj instanceof DOMTokenList) return true
@@ -996,8 +1342,8 @@ class Evaluator {
             return
         }
 
-        if (prop instanceof HTMLIFrameElement
-            || prop instanceof HTMLScriptElement
+        if ((typeof HTMLIFrameElement !== 'undefined' && prop instanceof HTMLIFrameElement)
+            || (typeof HTMLScriptElement !== 'undefined' && prop instanceof HTMLScriptElement)
             || (typeof SVGScriptElement !== 'undefined' && prop instanceof SVGScriptElement)) {
             throw new Error('Accessing iframes and scripts is prohibited in the CSP build')
         }
@@ -1016,7 +1362,18 @@ class Evaluator {
     }
 }
 
-export function generateRuntimeFunction(expression) {
+const runtimeFunctionCache = new Map()
+const fallbackRuntimeFunctionCache = new Map()
+
+export function generateRuntimeFunction(expression, options = {}) {
+    const cache = options.fallbackToExpression
+        ? fallbackRuntimeFunctionCache
+        : runtimeFunctionCache
+
+    if (cache.has(expression)) {
+        return cache.get(expression)
+    }
+
     try {
         const tokenizer = new Tokenizer(expression);
         const tokens = tokenizer.tokenize();
@@ -1024,14 +1381,31 @@ export function generateRuntimeFunction(expression) {
         const ast = parser.parse();
         const evaluator = new Evaluator();
 
-        return function(options = {}) {
+        const runtimeFunction = function(options = {}) {
             const { scope = {}, context = null, forceBindingRootScopeToFunctions = false } = options;
             // Use the scope directly - mutations are expected for assignments
             return evaluator.evaluate({ node: ast, scope, context, forceBindingRootScopeToFunctions });
         };
+
+        cache.set(expression, runtimeFunction)
+
+        return runtimeFunction
     } catch (error) {
+        if (options.fallbackToExpression) {
+            const fallback = () => expression
+
+            cache.set(expression, fallback)
+
+            return fallback
+        }
+
         throw new Error(`CSP Parser Error: ${error.message}`);
     }
+}
+
+export function clearRuntimeFunctionCache() {
+    runtimeFunctionCache.clear()
+    fallbackRuntimeFunctionCache.clear()
 }
 
 // Also export the individual components for testing

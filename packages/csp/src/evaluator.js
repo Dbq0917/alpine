@@ -11,7 +11,7 @@ export function cspRawEvaluator(el, expression, extras = {}) {
 
     let params = extras.params ?? []
 
-    let evaluate = generateRuntimeFunction(expression)
+    let evaluate = generateRuntimeFunction(expression, { fallbackToExpression: true })
 
     let result = evaluate({
         scope,
@@ -59,7 +59,7 @@ function generateEvaluator(el, expression, dataStack) {
     return (receiver = () => {}, { scope = {}, params = [] } = {}) => {
         let completeScope = mergeProxies([scope, ...dataStack])
 
-        let evaluate = generateRuntimeFunction(expression)
+        let evaluate = generateRuntimeFunction(expression, { fallbackToExpression: true })
 
         let returnValue = evaluate({
             scope: completeScope,
